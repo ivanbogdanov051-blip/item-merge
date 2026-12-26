@@ -1,0 +1,6 @@
+#!/bin/sh
+# When the game (index.html) or the builder is being committed, rebuild arena/ from exactly that version and add it to the same commit.
+git diff --cached --quiet -- index.html tools/build-arena.mjs vendor && exit 0
+command -v node >/dev/null 2>&1 || { echo "Node.js was not found: arena/ was NOT rebuilt. Run 'npm run build' and commit arena/."; exit 1; }
+node tools/build-arena.mjs --staged || { echo "The Arena build failed, so nothing was committed. See the message above."; exit 1; }
+git add arena/index.html arena/three.min.js

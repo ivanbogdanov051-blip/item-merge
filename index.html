@@ -182,7 +182,7 @@
     <b>Sell</b><span>Drag onto 💰</span>
     <b>Ability</b><span>🌈 items: Right-click · R · ✨</span>
   </div></details>
-  <div class="row"><button id="playBtn" disabled>Generating world…</button><button id="newWorldBtn" class="sec" type="button" style="display:none">🌍 New World</button><button id="startSkin" class="sec" type="button">🎨 Skin</button><button id="startSettings" class="sec" type="button">⚙️ Settings</button></div>
+  <div class="row"><button id="playBtn" data-iu-start disabled>Generating world…</button><button id="newWorldBtn" class="sec" type="button" style="display:none">🌍 New World</button><button id="startSkin" class="sec" type="button">🎨 Skin</button><button id="startSettings" class="sec" type="button">⚙️ Settings</button></div>
   <div id="mpBox">
     <div class="mpt">👥 Multiplayer</div>
     <div class="mpr"><input id="mpName" maxlength="14" placeholder="Your name" autocomplete="off"></div>
@@ -212,6 +212,11 @@
   <div class="row" style="margin-top:12px"><button id="skinRand" class="sec" type="button">🎲 Random</button><button id="skinReset" class="sec" type="button">↺ Default</button><button id="skinDone" type="button">✔ Done</button></div>
   <p style="font-size:13px;opacity:.75;margin-top:10px">Your friends see your skin in multiplayer. Drag the preview to turn it.</p>
 </div></div>
+<div class="screen" id="askScreen" style="display:none"><div class="panel">
+  <h1 style="font-size:40px">🌍 New World?</h1>
+  <p>Start a brand new world? Your saved game will be deleted.</p>
+  <div class="row"><button id="askYes" type="button">Yes, new world</button><button id="askNo" class="sec" type="button">Cancel</button></div>
+</div></div>
 <div class="screen" id="settings" style="display:none"><div class="panel">
   <h1 style="font-size:40px">Settings</h1>
   <div class="setg">
@@ -232,6 +237,89 @@
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 'use strict';
+// ============================================================ platform: ONE game, two homes
+// Author's site (GitHub Pages): saves live in localStorage, friends connect with PeerJS.
+// IU Arena (globalThis.IUArena exists): saves live in the player's IU account, friends connect through an IU room.
+// Everything below runGame() is the same game in both places. arena/index.html is BUILT from this file (npm run build) — never edit it by hand.
+const iu = globalThis.IUArena || null;
+const IS_PHONE = matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints > 0 && !matchMedia('(pointer: fine)').matches);
+const LS_OK = (() => { try { localStorage.setItem('mq-test', '1'); localStorage.removeItem('mq-test'); return true; } catch (e) { return false; } })(); // false inside a sandboxed frame
+const SAVE_KEY = 'mq-save-v1';
+const IU_KEYS = { [SAVE_KEY]: 'progress.v1', 'mq-settings': IS_PHONE ? 'settings-phone.v1' : 'settings-computer.v1', 'mq-skin': 'skin.v1', 'mq-name': 'name.v1' }; // a phone never overwrites the computer's settings
+const store = { mem: new Map(), iu: !!(iu && iu.storage),
+  get(k) { try { if (this.iu) { const v = iu.storage.getItem(IU_KEYS[k]); return typeof v === 'string' ? v : null; } if (LS_OK) return localStorage.getItem(k); } catch (e) { } return this.mem.has(k) ? this.mem.get(k) : null; },
+  set(k, v) { try { if (this.iu) { iu.storage.setItem(IU_KEYS[k], v); return true; } if (LS_OK) { localStorage.setItem(k, v); return true; } } catch (e) { return false; } this.mem.set(k, v); return false; }, // false = not really saved
+  clearSave() { if (this.iu) this.set(SAVE_KEY, JSON.stringify({ v: 1, gone: 1, sid: newSid() })); else if (LS_OK) { try { localStorage.removeItem(SAVE_KEY); } catch (e) { } } else this.mem.delete(SAVE_KEY); } };
+const newSid = () => Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+// The world is built once from its seed. Going to another world (a friend's, a new one) reloads the page on the author's site.
+// In a sandboxed frame a reload would lose the room and the save, so there the page is put back and the game starts again in place.
+const IN_PLACE = !!iu || !LS_OK;
+const PAGE_UI = IN_PLACE ? [...document.body.children].filter(e => e.tagName !== 'SCRIPT').map(e => e.cloneNode(true)) : null;
+let game = null;
+function goToWorld(join) {
+  if (!IN_PLACE) { if (join) sessionStorage.setItem('mq-join', JSON.stringify(join)); else sessionStorage.removeItem('mq-join'); location.reload(); return; }
+  const old = game; setTimeout(() => { if (game !== old) return; old.stop();
+    for (const e of [...document.body.children]) if (e.tagName !== 'SCRIPT') e.remove();
+    document.body.prepend(...PAGE_UI.map(e => e.cloneNode(true))); game = runGame(join); }, 30);
+}
+// ---- IU room. The code is made once by whoever creates the room (iu.roomCode); friends type it in. 8 places.
+const ROOM_MAX = 8, ROOM = { code: null, info: null, off: false, wait: null, timer: 0 };
+const idOf = v => String(v && typeof v === 'object' ? v.id : v);
+function roomDone(err) { const w = ROOM.wait; if (!w) return false; clearTimeout(ROOM.timer); ROOM.wait = null; if (err) leaveRoom(); w(err); return true; }
+function leaveRoom() { if (!iu || !ROOM.code) return; ROOM.code = ROOM.info = null; ROOM.off = false; try { iu.leave(); } catch (e) { } }
+function enterRoom(code, done) { // done(errorText | null)
+  if (!iu) return done(null); // the author's site has no rooms: PeerJS finds the friend by code
+  if (ROOM.code === code && ROOM.info) return done(null); // still in it (the world was rebuilt around us)
+  leaveRoom(); ROOM.code = code; ROOM.info = null; ROOM.wait = done;
+  ROOM.timer = setTimeout(() => roomDone('The room did not answer. Check your internet and try again.'), 15000);
+  try { iu.join({ code, limit: ROOM_MAX }); } catch (e) { roomDone('Could not open the room. Try again.'); }
+}
+function roomFailed(e) { const c = e && +e.code, msg = c === 4014 ? 'Rooms are not available right now.' : 'Could not enter this room — it may be full (8 players max) or closed. Try again.';
+  if (!roomDone(msg) && ROOM.code) { leaveRoom(); game.net.kicked(msg); } }
+if (iu && iu.on) {
+  iu.on('room', r => { if (!ROOM.code || !r) return; ROOM.info = r; const back = ROOM.off; ROOM.off = false; if (!roomDone(null) && back) game.net.back(); });
+  iu.on('offline', e => { if (!ROOM.code) return; const c = e && +e.code; if (c === 4013 || c === 4014) return roomFailed(e); if (ROOM.off) return; ROOM.off = true; if (!ROOM.wait) game.net.offline(); });
+  iu.on('roomError', roomFailed);
+  iu.on('message', m => { if (m && ROOM.code) game.net.broadcast(m); });
+  iu.on('saved', () => { clearTimeout(store.waiting); store.waiting = 0; });
+}
+// ---- IU limits: about 20 messages a second and 4 KB each for one player. The game talks more often than that, so messages are packed:
+// a link keeps only the newest position / monster list / time of day, sends everything else in order, and cuts big messages into numbered parts.
+const LATEST = { st: m => 'st:' + m.id, ms: () => 'ms', tod: () => 'tod' }, PACK = 3600, PART = 2400, NET_MS = 60;
+function makeLink() {
+  const l = { q: [], last: new Map(), parts: [], seq: 0,
+    push(m) { const k = LATEST[m.t]; if (k) l.last.set(k(m), m); else l.q.push(m); },
+    next() { // the next packet to send, or null
+      if (l.parts.length) return Object.assign({ q: ++l.seq }, l.parts.shift());
+      const out = []; let size = 0;
+      const fits = m => { const n = JSON.stringify(m).length; if (out.length && size + n > PACK) return false; size += n; out.push(m); return true; };
+      while (l.q.length && fits(l.q[0])) l.q.shift();
+      if (!l.q.length) for (const [k, m] of l.last) { if (!fits(m)) break; l.last.delete(k); } // after the events: a monster list must never overtake a defeat
+      if (!out.length) return null;
+      if (size > PACK * 1.6) { const s = JSON.stringify(out), n = Math.ceil(s.length / PART); for (let i = 0; i < n; i++) l.parts.push({ i, n, s: s.slice(i * PART, (i + 1) * PART) }); return l.next(); }
+      return { q: ++l.seq, m: out }; } };
+  return l;
+}
+function makeInbox(deliver, last = 0) { let buf = null; // drops repeats (same number twice) and puts parts back together
+  return d => { if (!d || typeof d !== 'object' || !Number.isInteger(d.q) || d.q <= last) return; last = d.q; let list = d.m;
+    if (typeof d.s === 'string') { if (d.i === 0) buf = { n: d.n, s: [] }; if (!buf || buf.n !== d.n || buf.s.length !== d.i || !(d.n <= 2000)) { buf = null; return; }
+      buf.s.push(d.s); if (buf.s.length < buf.n) return; try { list = JSON.parse(buf.s.join('')); } catch (e) { } buf = null; }
+    if (Array.isArray(list)) for (const m of list.slice(0, 2000)) deliver(m); }; }
+function wrapConn(c) { // an iu.Peer channel that looks like a PeerJS connection to the game
+  if (!iu) return c;
+  const h = { open: [], data: [], close: [], error: [] }, link = makeLink(), once = {}, fire = (ev, a) => { if (ev !== 'data') { if (once[ev]) return; once[ev] = 1; } for (const f of h[ev]) f(a); };
+  c.on('open', () => fire('open')); c.on('close', () => fire('close')); c.on('data', makeInbox(d => fire('data', d)));
+  return { peer: c.peer, link, get open() { return !once.close && c.open !== false; }, send: m => link.push(m), on: (ev, f) => h[ev].push(f),
+    flush() { try { for (let p, n = 0; n < 20 && this.open && (p = link.next()); n++) c.send(p); } catch (e) { } }, emit(p) { try { c.send(p); } catch (e) { } },
+    close() { this.flush(); try { c.close(); } catch (e) { } } };
+}
+
+// ============================================================ the game
+function runGame(BOOT_JOIN) {
+const life = new AbortController(); // everything the game hangs on the page goes away with it
+const onWin = (ev, f, o) => window.addEventListener(ev, f, Object.assign({ signal: life.signal }, o));
+const onDoc = (ev, f, o) => document.addEventListener(ev, f, Object.assign({ signal: life.signal }, o));
+let worldReady; const ready = new Promise(r => worldReady = r);
 // ============================================================ helpers
 const V3 = THREE.Vector3;
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
@@ -239,23 +327,34 @@ const lerp = (a, b, t) => a + (b - a) * t;
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 // ---- saved game (made by sleeping in a bed): the world is rebuilt from the same seed, then your progress is put back
-const SAVE_KEY = 'mq-save-v1';
-function loadSave() { try { const s = JSON.parse(localStorage.getItem(SAVE_KEY)); return s && s.v === 1 && s.seed ? s : null; } catch (e) { return null; } }
+function loadSave() { try { return cleanSave(JSON.parse(store.get(SAVE_KEY))); } catch (e) { return null; } }
+const storedSid = () => { try { const s = JSON.parse(store.get(SAVE_KEY)); return s ? s.sid : undefined; } catch (e) { return undefined; } };
+let saveSid = storedSid(); // which save this game continues
+// check version, types and ranges of a save before the world is built from it (items are checked in deser)
+function cleanSave(s) {
+  if (!s || typeof s !== 'object' || s.v !== 1 || !Number.isFinite(s.seed) || !s.seed) return null;
+  const n = (v, lo, hi, d) => Number.isFinite(v) ? clamp(v, lo, hi) : d, arr = v => Array.isArray(v) ? v : [], nums = (a, k) => Array.isArray(a) && a.length >= k && a.every(Number.isFinite), b = s.bed;
+  if (!b || ![b.x, b.y, b.z].every(Number.isFinite)) return null;
+  return Object.assign({}, s, { day: Math.round(n(s.day, 1, 1e6, 1)), tod: n(s.tod, 0, .9999, .06), coins: Math.round(n(s.coins, 0, 1e12, 30)), kills: Math.round(n(s.kills, 0, 1e9, 0)), merges: Math.round(n(s.merges, 0, 1e9, 0)), baseMax: n(s.baseMax, 100, 1e8, 100),
+    sel: Math.round(n(s.sel, 0, 1e3, 0)), inv: arr(s.inv), armor: s.armor && typeof s.armor === 'object' ? s.armor : {}, disc: arr(s.disc).filter(x => typeof x === 'string'), digs: arr(s.digs).filter(d => nums(d, 4)),
+    opened: arr(s.opened).filter(Number.isInteger), lairs: arr(s.lairs).filter(Array.isArray), realms: arr(s.realms), hellEnt: s.hellEnt && [s.hellEnt.x, s.hellEnt.y, s.hellEnt.z].every(Number.isFinite) ? s.hellEnt : null });
+}
 // joining a friend's game reloads the page into THEIR world (same seed); your own save is left untouched
-const JOIN = (() => { try { const j = JSON.parse(sessionStorage.getItem('mq-join')); return j && j.seed && j.code ? j : null; } catch (e) { return null; } })();
+const JOIN = IN_PLACE ? BOOT_JOIN || null : (() => { try { const j = JSON.parse(sessionStorage.getItem('mq-join')); return j && j.seed && j.code ? j : null; } catch (e) { return null; } })();
 const SAVE = JOIN ? null : loadSave();
 let PROXY = null, HIT_FROM = null; // host only: PROXY = the friend a monster is currently chasing, HIT_FROM = the friend whose hit is being applied
-const NET = { role: null, peer: null, conns: new Map(), host: null, code: null, ff: false, id: 'host', others: new Map(), sendT: 0, todT: 0, pvp: null };
+const NET = { role: null, peer: null, conns: new Map(), host: null, code: null, ff: false, id: 'host', others: new Map(), sendT: 0, todT: 0, pvp: null,
+  busy: false, lost: null, hostPid: null, inbox: null, all: null, turn: 0, line: 0, actions: 0 }; // (this line: IU rooms)
 const WORLD_SEED = JOIN ? JOIN.seed : SAVE ? SAVE.seed : 1 + Math.floor(Math.random() * 1e9);
 const rand = mulberry32(WORLD_SEED);
 const R = (a, b) => a + rand() * (b - a);
 const pick = arr => arr[Math.floor(rand() * arr.length)];
 // phones/tablets: a coarse (finger) pointer. Laptops with touchscreens keep mouse controls until you actually touch the screen.
-const autoTouch = matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints > 0 && !matchMedia('(pointer: fine)').matches);
+const autoTouch = IS_PHONE;
 let isTouch = autoTouch;
 const settings = { bright: 1, sens: 1, touch: 'auto', music: .5 };
-try { Object.assign(settings, JSON.parse(localStorage.getItem('mq-settings') || '{}')); } catch (e) { }
-function saveSettings() { try { localStorage.setItem('mq-settings', JSON.stringify(settings)); } catch (e) { } }
+try { Object.assign(settings, JSON.parse(store.get('mq-settings') || '{}')); } catch (e) { }
+function saveSettings() { store.set('mq-settings', JSON.stringify(settings)); }
 
 // gradient noise
 const PERM = new Uint8Array(512), GX = new Float32Array(256), GY = new Float32Array(256);
@@ -304,7 +403,7 @@ function fitView() {
   camera.fov = vmCam.fov = vfov; camera.aspect = vmCam.aspect = a;
   camera.updateProjectionMatrix(); vmCam.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
 }
-addEventListener('resize', fitView); addEventListener('orientationchange', () => setTimeout(fitView, 200)); fitView();
+onWin('resize', fitView); onWin('orientationchange', () => setTimeout(fitView, 200)); fitView();
 
 const hemi = new THREE.HemisphereLight(0xcfe8ff, 0x4a5a2a, 0.7); scene.add(hemi);
 const ambient = new THREE.AmbientLight(0xffffff, 0.12); scene.add(ambient);
@@ -1483,7 +1582,7 @@ function dropAction(from, t) {
   if (isArmorRef(from) && !isArmorRef(t)) return 'unequip';
   return 'move';
 }
-addEventListener('pointermove', e => {
+onWin('pointermove', e => {
   if (!drag || e.pointerId !== drag.id) return;
   const src = getSlot(drag.from);
   if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 7) { drag.moved = true; hideInfo(); ghost.style.display = 'block'; ghost.querySelector('img').src = src.icon; }
@@ -1530,7 +1629,7 @@ function endDrag(e) {
     spawnLoot(it, player.pos.x + f.x * 2.5, player.pos.z + f.z * 2.5, false, 1.2);
   }
 }
-addEventListener('pointerup', endDrag); addEventListener('pointercancel', endDrag);
+onWin('pointerup', endDrag); onWin('pointercancel', endDrag);
 // ---- coins: earned from monsters, spent on merging
 let coins = 30, mergesDone = 0;
 const ingredients = it => Object.values(it.traits).reduce((a, b) => a + b, 0);
@@ -1797,7 +1896,7 @@ const SKIN_ENUM = { hs: HAIR_STYLES, hat: HATS, back: BACKS, es: EYE_STYLES, br:
 function skinStr(k) { return SKIN_KEYS.map(n => (k[n] >>> 0).toString(16)).join('.'); }
 function parseSkin(str) { const k = Object.assign({}, SKIN_DEF); if (typeof str !== 'string' || str.length > 160) return k; const p = str.split('.');
   SKIN_KEYS.forEach((n, i) => { const v = parseInt(p[i], 16); if (Number.isFinite(v)) k[n] = SKIN_ENUM[n] ? clamp(v, 0, SKIN_ENUM[n].length - 1) : clamp(v, 0, 0xffffff); }); return k; }
-let mySkin = (() => { try { return parseSkin(localStorage.getItem('mq-skin') || ''); } catch (e) { return Object.assign({}, SKIN_DEF); } })();
+let mySkin = (() => { try { return parseSkin(store.get('mq-skin') || ''); } catch (e) { return Object.assign({}, SKIN_DEF); } })();
 const shade = (c, f) => { const o = new THREE.Color(c); o.multiplyScalar(f); return o.getHex(); };
 // proportions: hips 0.92, shoulders 1.55, head centre 1.88 (radius .25) — a person, not a ball with legs
 const HEAD_Y = 1.88, HEAD_R = .25;
@@ -3247,7 +3346,7 @@ function resolveCollisions(p, r, h = 1.8) {
 // ============================================================ input
 const keys = {};
 let attackHeld = false, jumpHeld = false;
-addEventListener('keydown', e => {
+onWin('keydown', e => {
   if (e.target && e.target.tagName === 'INPUT' && e.target.type !== 'range' && e.target.type !== 'checkbox') { if (e.code === 'Enter' && e.target.id === 'joinCode') document.getElementById('joinBtn').click(); return; } // typing a name / room code
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(e.code)) e.preventDefault();
   if ((e.code === 'Tab' || e.code === 'KeyI') && locked()) document.exitPointerLock();
@@ -3262,24 +3361,24 @@ addEventListener('keydown', e => {
   if (e.code === 'KeyR') useAbility();
   const m = e.code.match(/^Digit(\d)$/); if (m) select((+m[1] + 9) % 10);
 });
-addEventListener('keyup', e => { keys[e.code] = false; if (e.code === 'Space') jumpHeld = false; if (e.code === 'KeyF' || e.code === 'KeyJ' || e.code === 'Enter') attackHeld = false; });
+onWin('keyup', e => { keys[e.code] = false; if (e.code === 'Space') jumpHeld = false; if (e.code === 'KeyF' || e.code === 'KeyJ' || e.code === 'Enter') attackHeld = false; });
 // release everything when the tab/frame loses focus, so nothing stays "stuck"
 function releaseAll() { for (const k in keys) keys[k] = false; attackHeld = jumpHeld = false; camDrag = null;
   if (typeof joyEnd === 'function' && joyId !== null) joyEnd({ pointerId: joyId }); }
-addEventListener('blur', releaseAll);
-document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
-addEventListener('pointerdown', () => { try { window.focus(); } catch (e) { } }, true); // keyboard keeps working inside an embedded frame
+onWin('blur', releaseAll);
+onDoc('visibilitychange', () => { if (document.hidden) releaseAll(); });
+onWin('pointerdown', () => { try { window.focus(); } catch (e) { } }, { capture: true }); // keyboard keeps working inside an embedded frame
 let camYaw = Math.PI, camPitch = 0;
 const cv = renderer.domElement; let camDrag = null;
 const locked = () => document.pointerLockElement === cv;
 const lockHint = document.getElementById('lockHint');
 // mouse capture can be blocked (e.g. inside some embedded pages) -> fall back to "hold & drag to look"
 let lockWorked = false, lockFailed = false;
-document.addEventListener('pointerlockchange', () => { if (locked()) lockWorked = true; else attackHeld = false; updateLockHint(); });
-document.addEventListener('pointerlockerror', () => { if (!lockWorked && !lockFailed) { lockFailed = true; toast('🖱️ Mouse capture isn\'t available here — hold the mouse button and drag to look around', 4000); } updateLockHint(); });
+onDoc('pointerlockchange', () => { if (locked()) lockWorked = true; else attackHeld = false; updateLockHint(); });
+onDoc('pointerlockerror', () => { if (!lockWorked && !lockFailed) { lockFailed = true; toast('🖱️ Mouse capture isn\'t available here — hold the mouse button and drag to look around', 4000); } updateLockHint(); });
 function updateLockHint() { lockHint.style.display = (!isTouch && !lockFailed && state === 'play' && alive && !locked()) ? 'block' : 'none'; }
 function tryLock() { if (lockFailed) return; try { const p = cv.requestPointerLock(); if (p && p.catch) p.catch(() => { if (!lockWorked) { lockFailed = true; updateLockHint(); } }); } catch (e) { lockFailed = true; } }
-document.addEventListener('mousemove', e => { if (!locked()) return;
+onDoc('mousemove', e => { if (!locked()) return;
   camYaw -= e.movementX * .0024 * settings.sens; camPitch = clamp(camPitch - e.movementY * .0024 * settings.sens, -1.45, 1.45); });
 cv.addEventListener('pointerdown', e => {
   if (e.pointerType === 'touch' && !isTouch && settings.touch === 'auto') setTouchUI(true); // touchscreen detected
@@ -3301,7 +3400,7 @@ const camUp = e => {
   if (!camDrag || e.pointerId !== camDrag.id) return; if (!camDrag.moved && state === 'play') attack(); camDrag = null; };
 const camEnd = e => { if (camDrag && e.pointerId === camDrag.id) camDrag = null; };
 cv.addEventListener('pointerup', camUp); cv.addEventListener('pointercancel', camEnd); cv.addEventListener('lostpointercapture', camEnd);
-addEventListener('wheel', e => { if (state !== 'play') return; select((sel + (e.deltaY > 0 ? 1 : 9)) % 10); }, { passive: true });
+onWin('wheel', e => { if (state !== 'play') return; select((sel + (e.deltaY > 0 ? 1 : 9)) % 10); }, { passive: true });
 cv.addEventListener('contextmenu', e => e.preventDefault());
 // touch joystick + buttons
 const joy = document.getElementById('joy'), knob = document.getElementById('knob'); let joyVec = { x: 0, y: 0 }, joyId = null;
@@ -3327,8 +3426,8 @@ function setTouchUI(v) {
   updateRotateHint(); updateLockHint();
 }
 const rotateHint = document.getElementById('rotateHint');
-function updateRotateHint() { const d = (isTouch && state === 'play' && innerHeight > innerWidth * 1.1) ? 'block' : 'none'; if (rotateHint.style.display !== d) rotateHint.style.display = d; }
-addEventListener('resize', updateRotateHint);
+function updateRotateHint() { const d = (isTouch && state === 'play' && alive && innerHeight > innerWidth * 1.1) ? 'block' : 'none'; if (rotateHint.style.display !== d) rotateHint.style.display = d; }
+onWin('resize', updateRotateHint);
 function applySettings() {
   renderer.toneMappingExposure = settings.bright;
   setTouchUI(settings.touch === 'on' ? true : settings.touch === 'off' ? false : autoTouch);
@@ -3384,7 +3483,7 @@ function resumeGame() {
 document.getElementById('pauseBtn').onclick = pauseGame;
 document.getElementById('resumeBtn').onclick = resumeGame;
 document.getElementById('pauseSettings').onclick = openSettings;
-document.addEventListener('visibilitychange', () => { if (document.hidden) pauseGame(); });
+onDoc('visibilitychange', () => { if (document.hidden) pauseGame(); syncPlaying(); });
 document.getElementById('startSettings').onclick = openSettings;
 document.getElementById('closeSettings').onclick = closeSettings;
 document.getElementById('fsBtn').onclick = async () => {
@@ -3447,13 +3546,21 @@ function onNewDay() {
 
 // ============================================================ saving: sleep in a bed to save; next time you can Continue
 const ser = it => it ? { t: it.traits, p: it.power, r: it.tier } : null;
-const deser = o => o && o.t ? makeItem(o.t, o.p, o.r) : null;
+function deser(o) { if (!o || !o.t || typeof o.t !== 'object') return null; const t = {}; for (const k in o.t) if (BASE[k] && Number.isFinite(o.t[k]) && o.t[k] > 0) t[k] = o.t[k]; // unknown or broken items are skipped
+  return Object.keys(t).length ? makeItem(t, Number.isFinite(o.p) ? Math.max(0, o.p) : 1, Number.isFinite(o.r) ? Math.max(1, Math.round(o.r)) : 1) : null; }
 let baseChestCount = 0;
+let saveClash = false;
 function saveGame() { if (!player.bed || NET.role === 'guest' || JOIN) return false; // a friend's world isn't saved over your own
-  try { localStorage.setItem(SAVE_KEY, JSON.stringify({ v: 1, seed: WORLD_SEED, day: dayNum, tod, coins, kills: player.kills, merges: mergesDone, baseMax: player.baseMax, bed: player.bed,
+  saveClash = false; const sid = newSid();
+  try { if (store.iu && storedSid() !== saveSid) { saveClash = true; return false; } // an old tab must not overwrite newer progress
+    const data = JSON.stringify({ v: 1, sid, seed: WORLD_SEED, day: dayNum, tod, coins, kills: player.kills, merges: mergesDone, baseMax: player.baseMax, bed: player.bed,
     inv: inv.map(ser), armor: Object.fromEntries(EQUIP_SLOTS.map(k => [k, ser(armor[k])])), sel, disc: [...discovered], book: bookOwned, digs: digLog,
     opened: chests.slice(0, baseChestCount).map((c, i) => c.open ? i : -1).filter(i => i >= 0), lairs: lairs.map(L => [L.defeated ? 1 : 0, L.lvl]),
-    realms: [hellZone && hellZone.found ? 1 : 0, skyZone && skyZone.found ? 1 : 0], hellEnt: hellZone && hellZone.found ? hellZone.ent : null, time: Date.now() })); return true; }
+    realms: [hellZone && hellZone.found ? 1 : 0, skyZone && skyZone.found ? 1 : 0], hellEnt: hellZone && hellZone.found ? hellZone.ent : null, time: Date.now() });
+    if (store.iu && data.length > 450000) return false;
+    if (!store.set(SAVE_KEY, data)) return false; saveSid = sid;
+    if (store.iu) { clearTimeout(store.waiting); store.waiting = setTimeout(() => toast('⚠️ The save is not confirmed yet — check your internet before closing the game.', 5000), 8000); }
+    return true; }
   catch (e) { return false; } }
 function applySave(S) {
   for (const d of S.digs || []) deformTerrain(d[0], d[1], d[2], d[3], true);
@@ -3475,7 +3582,7 @@ function sleepInBed(b) {
     tod = .02; dayNum++; onNewDay(); sunrise(); updateSky.wasNight = false; slept = true; }
   player.hp = player.max;
   const ok = saveGame();
-  toast(`🛏️ ${slept ? `You slept through the night — <b>Day ${dayNum}</b>.<br>` : ''}${ok ? '<b style="color:#8fff9a">Game saved!</b> You can close the game and Continue later.<br>You will wake up here after dying.' : (NET.role === 'guest' || JOIN) ? 'You will wake up here after dying.<br><small>(Only the host\'s game is saved in multiplayer.)</small>' : 'Could not save (storage blocked)'}`, 4500);
+  toast(`🛏️ ${slept ? `You slept through the night — <b>Day ${dayNum}</b>.<br>` : ''}${ok ? '<b style="color:#8fff9a">Game saved!</b> You can close the game and Continue later.<br>You will wake up here after dying.' : (NET.role === 'guest' || JOIN) ? 'You will wake up here after dying.<br><small>(Only the host\'s game is saved in multiplayer.)</small>' : saveClash ? '⚠️ Not saved: this game was continued in another tab or device.<br>Open the game again to get the newer save.' : 'Could not save (storage blocked)'}`, 4500);
   [392, 494, 587].forEach((f, k) => setTimeout(() => sfx(f, .3, 'sine', .05, 1), k * 140));
 }
 let nearBed = null;
@@ -3487,7 +3594,9 @@ function updateHouses(dt) {
   if (!alive || player.under) return;
   for (const b of beds) if (Math.hypot(P.x - b.x, P.z - b.z) < 2 && Math.abs(P.y - b.y) < 2) { nearBed = b; break; }
 }
-document.getElementById('newWorldBtn').onclick = () => { if (confirm('Start a brand new world? Your saved game will be deleted.')) { try { localStorage.removeItem(SAVE_KEY); } catch (e) { } location.reload(); } };
+document.getElementById('newWorldBtn').onclick = () => { document.getElementById('askScreen').style.display = 'block'; };
+document.getElementById('askNo').onclick = () => { document.getElementById('askScreen').style.display = 'none'; };
+document.getElementById('askYes').onclick = () => { store.clearSave(); goToWorld(null); };
 // ============================================================ minimap
 const mm = document.getElementById('minimap'), mctx = mm.getContext('2d');
 const mapImg = document.createElement('canvas');
@@ -3527,89 +3636,147 @@ function drawMinimap() {
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const PID = c => 'mergequest-v1-' + c, mpEl = id => document.getElementById(id);
 const myName = () => (mpEl('mpName').value.trim().replace(/\s+/g, ' ') || 'Player').slice(0, 14);
-try { const n = localStorage.getItem('mq-name'); if (n) mpEl('mpName').value = n; } catch (e) { }
-mpEl('mpName').addEventListener('change', () => { try { localStorage.setItem('mq-name', myName()); } catch (e) { } });
+{ const n = store.get('mq-name'); if (n) mpEl('mpName').value = n; }
+mpEl('mpName').addEventListener('change', () => { store.set('mq-name', myName()); });
 const num = (v, lo, hi) => { v = +v; return Number.isFinite(v) ? clamp(v, lo, hi) : lo; };
 function mpStatus(h) { mpEl('mpStatus').innerHTML = h; }
+const netReady = () => iu ? !!(iu.Peer && iu.join) : !!window.Peer;
+const newPeer = id => iu ? new iu.Peer(id || 'mq-guest-' + newSid()) : id ? new Peer(id) : new Peer();
+const cleanCode = raw => { const c = String(raw || '').toUpperCase(); return iu ? c.replace(/[^0-9A-F]/g, '') : c.replace(/[^A-Z0-9]/g, ''); };
+const CODE_LEN = iu ? 12 : 5, showCode = c => c && c.length === 12 ? c.match(/.{4}/g).join(' ') : c;
+if (iu) { const i = mpEl('joinCode'); i.maxLength = 14; i.placeholder = 'ROOM CODE'; i.style.width = '168px'; i.style.letterSpacing = '0'; }
 function netSend(msg, except) { // guests → host; host → every guest (except the one it came from)
+  if (NET.lost) { if (msg.t === 'drop' || msg.t === 'dig') NET.lost.keep.push(msg); return; } // reconnecting: only things that would get lost are kept
+  if (iu && NET.role === 'host') { if (ROOM.off) return; if (NET.conns.size > 2) { NET.all.push(except ? Object.assign({}, msg, { xx: except.peer }) : msg); return; } } // 3+ friends: one message to the whole room
   try { if (NET.role === 'guest') { if (NET.host && NET.host.open) NET.host.send(msg); }
     else if (NET.role === 'host') for (const c of NET.conns.values()) if (c !== except && c.open) c.send(msg); } catch (e) { } }
 function netTo(id, msg) { if (NET.role === 'host') { const c = NET.conns.get(id); try { if (c && c.open) c.send(msg); } catch (e) { } } else netSend(msg); }
 function updateMpHud() {
   const n = NET.others.size + 1;
-  mpEl('mpHud').innerHTML = NET.role ? `👥 Room <b>${NET.code}</b> · ${n} player${n === 1 ? '' : 's'}${NET.ff ? ' · ⚔️ FF' : ''}` : '';
+  mpEl('mpHud').innerHTML = NET.role ? `👥 Room <b>${showCode(NET.code)}</b> · ${n} player${n === 1 ? '' : 's'}${NET.ff ? ' · ⚔️ FF' : ''}` : '';
   const on = !!NET.role; mpEl('mpCtl').style.display = on ? 'none' : ''; mpEl('ffRow').style.display = on && NET.role !== 'host' ? 'none' : '';
 }
 function mpLobby() { // what the multiplayer box says once you're in a room
   const names = [...NET.others.values()].map(o => esc(o.name)).join(', ');
   mpStatus(NET.role === 'host'
-    ? `Room code: <b class="code">${NET.code}</b><br>Friends type this code and tap 🔗 Join.${names ? `<br>In your world: <b>${names}</b>` : ''}<br><button class="sec" type="button" onclick="leaveGame()">✖ Close room</button>`
-    : `✅ In room <b class="code">${NET.code}</b>${NET.ff ? ' · ⚔️ friendly fire ON' : ''}${names ? `<br>Players: <b>${names}</b>` : ''}<br><button class="sec" type="button" onclick="leaveGame()">✖ Leave (back to your own world)</button>`);
+    ? `Room code: <b class="code">${showCode(NET.code)}</b><br>Friends type this code and tap 🔗 Join.${names ? `<br>In your world: <b>${names}</b>` : ''}<br><button class="sec" type="button" data-net="leave">✖ Close room</button>`
+    : `✅ In room <b class="code">${showCode(NET.code)}</b>${NET.ff ? ' · ⚔️ friendly fire ON' : ''}${names ? `<br>Players: <b>${names}</b>` : ''}<br><button class="sec" type="button" data-net="leave">✖ Leave (back to your own world)</button>`);
   updateMpHud();
 }
-function hostGame() {
-  if (NET.role || NET.peer) return;
-  if (!window.Peer) return mpStatus('⚠️ Multiplayer needs an internet connection — reload the game when you\'re online.');
+onDoc('click', e => { if (e.target && e.target.closest && e.target.closest('[data-net="leave"]')) leaveGame(); });
+function hostGame(fixed) {
+  if (NET.role || NET.peer || NET.busy) return;
+  if (!netReady()) return mpStatus('⚠️ Multiplayer needs an internet connection — reload the game when you\'re online.');
   if (JOIN) return mpStatus('Leave the room first to host your own game.');
-  const code = Array.from({ length: 5 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
-  mpStatus('Creating a room…'); try { localStorage.setItem('mq-name', myName()); } catch (e) { }
-  const peer = new Peer(PID(code)); NET.peer = peer;
-  peer.on('open', () => { NET.role = 'host'; NET.id = 'host'; NET.code = code; NET.ff = mpEl('ffChk').checked; mpLobby(); });
-  peer.on('connection', c => {
-    c.on('open', () => { if (NET.conns.size >= 7) { c.send({ t: 'full' }); setTimeout(() => c.close(), 300); return; }
-      NET.conns.set(c.peer, c); c.send(welcomeMsg()); });
+  const code = iu ? fixed || cleanCode(iu.roomCode()) : Array.from({ length: 5 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
+  mpStatus('Creating a room…'); store.set('mq-name', myName());
+  NET.busy = true; enterRoom(code, err => { NET.busy = false; if (life.signal.aborted) return; if (err) return mpStatus('⚠️ ' + err); hostPeer(code); });
+}
+function hostPeer(code) {
+  const peer = newPeer(PID(code)); NET.peer = peer;
+  peer.on('open', () => { if (NET.role === 'host') return; NET.role = 'host'; NET.id = 'host'; NET.code = code; NET.all = makeLink(); NET.ff = mpEl('ffChk').checked; mpLobby(); });
+  peer.on('connection', raw => { const c = wrapConn(raw); let met = false;
+    const opened = () => { if (met) return; met = true; ROOM.off = false; // (someone reached us: we are online)
+      if (NET.conns.size >= 7 && !NET.conns.has(c.peer)) { c.send({ t: 'full' }); setTimeout(() => c.close(), 300); return; }
+      flushAll(); NET.conns.set(c.peer, c); c.send(welcomeMsg()); };
+    c.on('open', opened); if (iu && raw.open) opened();
     c.on('data', d => netData(d, c)); c.on('close', () => dropConn(c)); c.on('error', () => dropConn(c)); });
   peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) { } }); // lost the matchmaking server: existing friends stay connected
-  peer.on('error', e => { if (e.type === 'unavailable-id' && !NET.role) { peer.destroy(); NET.peer = null; hostGame(); return; }
-    if (!NET.role) { peer.destroy(); NET.peer = null; mpStatus('⚠️ Could not create a room (' + esc(e.type || 'error') + '). Check your internet and try again.'); } });
+  peer.on('error', e => { if (NET.peer !== peer) return; e = e || {};
+    if (iu && NET.role === 'host') { if (e.type === 'unavailable-id') setTimeout(() => { if (NET.peer === peer && NET.role === 'host') hostBack(); }, 2000); return; } // our old address is still being released
+    if (e.type === 'unavailable-id' && !NET.role) { peer.destroy(); NET.peer = null; hostGame(); return; }
+    if (!NET.role) { peer.destroy(); NET.peer = null; leaveRoom(); mpStatus('⚠️ Could not create a room (' + esc(e.type || 'error') + '). Check your internet and try again.'); } });
 }
-function dropConn(c) { if (!NET.conns.has(c.peer)) return; NET.conns.delete(c.peer); netData({ t: 'bye', id: c.peer }, null); netSend({ t: 'bye', id: c.peer }); }
+function dropConn(c) { if (NET.conns.get(c.peer) !== c) return; // (an old line of someone who already came back)
+  NET.conns.delete(c.peer); netData({ t: 'bye', id: c.peer }, null); netSend({ t: 'bye', id: c.peer }); }
 function joinGame(raw, auto) {
-  const code = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (NET.role || NET.peer) return;
-  if (code.length !== 5) return mpStatus('Type the 5-letter room code your friend sees.');
-  if (!window.Peer) return mpStatus('⚠️ Multiplayer needs an internet connection — reload the game when you\'re online.' + (auto ? soloBtn() : ''));
-  try { localStorage.setItem('mq-name', myName()); } catch (e) { }
-  mpStatus(`Connecting to room <b>${code}</b>…`);
-  const peer = new Peer(); NET.peer = peer; let to = 0;
-  const fail = msg => { clearTimeout(to); if (NET.role) return; try { peer.destroy(); } catch (e) { } NET.peer = null; NET.host = null; mpStatus('⚠️ ' + msg + (auto ? soloBtn() : '')); };
+  const code = cleanCode(raw);
+  if (NET.role || NET.peer || NET.busy) return;
+  if (code.length !== CODE_LEN) return mpStatus(`Type the ${CODE_LEN}-${iu ? 'character' : 'letter'} room code your friend sees.`);
+  if (!netReady()) return mpStatus('⚠️ Multiplayer needs an internet connection — reload the game when you\'re online.' + (auto ? soloBtn() : ''));
+  store.set('mq-name', myName());
+  mpStatus(`Connecting to room <b>${showCode(code)}</b>…`);
+  NET.busy = true; enterRoom(code, err => { NET.busy = false; if (life.signal.aborted) return; if (err) return mpStatus('⚠️ ' + err + (auto ? soloBtn() : '')); guestPeer(code, auto); });
+}
+function guestPeer(code, auto) {
+  const peer = newPeer(); NET.peer = peer; let to = 0;
+  const fail = msg => { clearTimeout(to); if (NET.role || NET.peer !== peer) return; try { peer.destroy(); } catch (e) { } NET.peer = null; NET.host = null; leaveRoom(); mpStatus('⚠️ ' + msg + (auto ? soloBtn() : '')); };
   peer.on('open', id => {
-    const c = peer.connect(PID(code), { reliable: true }); NET.host = c;
-    to = setTimeout(() => fail(`No game found with code <b>${code}</b>.`), 15000);
-    c.on('data', d => {
+    if (NET.peer !== peer || (NET.host && NET.host.mine === peer)) return; // (open can come again after a reconnect)
+    const c = wrapConn(peer.connect(PID(code), iu ? { label: 'mq' } : { reliable: true })); NET.host = c; c.mine = peer;
+    to = setTimeout(() => fail(`No game found with code <b>${showCode(code)}</b>.`), iu ? 40000 : 15000); // (in a room a wrong code is noticed at once; the wait is for a slow host)
+    c.on('data', d => { if (NET.host !== c) return;
       if (d && d.t === 'full') return fail('That room is full (8 players max).');
       if (d && d.t === 'welcome') { clearTimeout(to);
         if (d.seed !== WORLD_SEED) { // load the host's world: same seed = same map
-          mpStatus('Loading your friend\'s world…'); sessionStorage.setItem('mq-join', JSON.stringify({ code, seed: d.seed, name: myName() })); location.reload(); return; }
+          mpStatus('Loading your friend\'s world…'); goToWorld({ code, seed: d.seed, name: myName() }); return; }
         NET.role = 'guest'; NET.id = id; NET.code = code; NET.ff = !!d.ff; tod = num(d.tod, 0, .999); dayNum = Math.round(num(d.day, 1, 1e6));
-        applyWelcome(d);
-        mpLobby(); if (state === 'play') toast(`👥 Joined room <b>${code}</b>`, 2500); return; }
+        NET.hostPid = d.pid || null; NET.inbox = makeInbox(m => { if (m && m.xx === NET.id) return; netData(m, c); }, d.bq | 0); // what the host says to the whole room
+        const lost = NET.lost; NET.lost = null; ROOM.off = false; if (lost) clearTimeout(lost.timer);
+        applyWelcome(d); if (lost) for (const m of lost.keep) netSend(m);
+        mpLobby(); if (state === 'play') toast(lost ? '📶 Back online!' : `👥 Joined room <b>${showCode(code)}</b>`, 2500); return; }
       netData(d, c); });
-    c.on('close', () => { if (NET.role !== 'guest') return fail('Could not connect.'); NET.role = null; for (const id of [...NET.others.keys()]) removeOther(id);
-      for (const m of monsters) { m.dead = true; scene.remove(m.g); } monsters.length = 0; ghostMap.clear(); // your own monsters take over again
-      try { peer.destroy(); } catch (e) { } NET.peer = NET.host = null; updateMpHud();
-      toast('👥 The host closed the game — you can keep playing here alone.', 4500); mpStatus('The host left.' + soloBtn()); });
+    c.on('close', () => { if (NET.role !== 'guest') return fail('Could not connect.'); if (NET.host !== c) return; if (iu) netLost(); else hostGone(); });
   });
-  peer.on('error', e => fail(e.type === 'peer-unavailable' ? `No game found with code <b>${code}</b>. Check the code — the host must have the game open.` : `Could not connect (${esc(e.type || 'error')}). Check your internet.`));
+  peer.on('error', e => fail(e.type === 'peer-unavailable' ? `No game found with code <b>${showCode(code)}</b>. Check the code — the host must have the game open.` : `Could not connect (${esc(e.type || 'error')}). Check your internet.`));
 }
-const soloBtn = () => `<br><button class="sec" type="button" onclick="leaveGame()">▶ Back to my own world</button>`;
+function hostGone() { // the host is really gone: this world goes on without them
+  if (NET.role !== 'guest') return; if (NET.lost) clearTimeout(NET.lost.timer); NET.lost = null; NET.role = null; for (const id of [...NET.others.keys()]) removeOther(id);
+  for (const m of monsters) { m.dead = true; scene.remove(m.g); } monsters.length = 0; ghostMap.clear(); // your own monsters take over again
+  try { NET.peer.destroy(); } catch (e) { } NET.peer = NET.host = null; leaveRoom(); updateMpHud();
+  toast('👥 The host closed the game — you can keep playing here alone.', 4500); mpStatus('The host left.' + soloBtn());
+}
+// IU room only: the line to the host broke. Keep the world, try to come back (waiting longer each time), then ask the host for the current state (a new welcome).
+function netLost() {
+  if (NET.lost || NET.role !== 'guest') return; const link = NET.host && NET.host.link;
+  NET.lost = { tries: 0, timer: 0, idle: 0, since: performance.now(), keep: link ? link.q.filter(m => m.t === 'drop' || m.t === 'dig') : [] };
+  toast('📶 Connection lost — reconnecting…', 3500); mpStatus('📶 Connection lost — reconnecting…' + soloBtn());
+  const again = () => { if (!NET.lost || life.signal.aborted) return; const L = NET.lost, here = ROOM.info && (ROOM.info.players || []).some(p => idOf(p) === NET.hostPid);
+    if (ROOM.off) L.since = performance.now(); // while WE are offline there is no limit…
+    if (!ROOM.off || ++L.idle % 15 === 0) { // …and now and then we knock anyway if (performance.now() - L.since > (here ? 60000 : 20000)) return hostGone(); L.tries++;
+      try { NET.peer.destroy(); } catch (e) { } NET.host = null; guestPeer(NET.code, true); }
+    if (NET.lost) NET.lost.timer = setTimeout(again, ROOM.off ? 1000 : Math.min(12000, 2000 + 2000 * NET.lost.tries)); };
+  NET.lost.timer = setTimeout(again, 300);
+}
+function hostBack() { // IU room only: the host's own line is back — open the same address again, friends reconnect by themselves
+  if (NET.role !== 'host') return; const code = NET.code; NET.all = makeLink();
+  try { NET.peer.destroy(); } catch (e) { } hostPeer(code); toast('📶 Back online!', 2500); mpLobby();
+}
+const netEvents = { // what the IU room tells the game
+  offline() { if (NET.role === 'guest') netLost(); else if (NET.role === 'host') { toast('📶 Connection lost — reconnecting…', 3500); for (const c of [...NET.conns.values()]) dropConn(c); } },
+  back() { if (NET.role === 'host') hostBack(); },
+  kicked(msg) { if (NET.role === 'guest') hostGone(); else if (NET.role) leaveGame(); mpStatus('⚠️ ' + msg + (JOIN ? soloBtn() : '')); },
+  broadcast(m) { if (NET.role === 'guest' && !NET.lost && NET.inbox && NET.hostPid && idOf(m.from) === NET.hostPid) NET.inbox(m.data); } };
+function flushAll() { if (!iu || !NET.all) return; try { for (let p, n = 0; n < 20 && (p = NET.all.next()); n++) iu.send(p); } catch (e) { } }
+// one packet every 60 ms at most (about 17 a second), whoever it is for (a hidden tab gets fewer, bigger turns)
+let pumpT = performance.now(), turns = 0;
+const pumpTimer = iu ? setInterval(() => { const now = performance.now(); turns = Math.min(document.hidden ? 20 : 2, turns + (now - pumpT) / NET_MS); pumpT = now; // (no burst after a slow moment)
+  if (!NET.role || ROOM.off) return;
+  for (; turns >= 1; turns--) { const lines = NET.role === 'guest' ? [NET.host] : [...NET.conns.values()]; NET.turn++; let p = null;
+    if (NET.role === 'host' && NET.turn % 2 === 0 && (p = NET.all.next())) { try { iu.send(p); } catch (e) { } continue; } // every other turn belongs to the whole room
+    for (let i = 0; i < lines.length && !p; i++) { const c = lines[(NET.line = (NET.line + 1) % lines.length)]; if (c && c.link && c.open && (p = c.link.next())) c.emit(p); }
+    if (!p && NET.role === 'host' && (p = NET.all.next())) { try { iu.send(p); } catch (e) { } }
+    if (!p) return; } }, NET_MS) : 0;
+const soloBtn = () => `<br><button class="sec" type="button" data-net="leave">▶ Back to my own world</button>`;
 function leaveGame() {
   const wasGuest = NET.role === 'guest' || JOIN;
-  netSend({ t: 'bye', id: NET.id }); try { if (NET.peer) NET.peer.destroy(); } catch (e) { }
+  netSend({ t: 'bye', id: NET.id }); if (iu) { flushAll(); for (const c of [NET.host, ...NET.conns.values()]) if (c) c.flush(); }
+  if (NET.lost) clearTimeout(NET.lost.timer); NET.lost = null; try { if (NET.peer) NET.peer.destroy(); } catch (e) { }
   NET.peer = NET.host = null; NET.role = null; NET.conns.clear(); for (const id of [...NET.others.keys()]) removeOther(id);
-  if (wasGuest) { sessionStorage.removeItem('mq-join'); location.reload(); return; }
+  leaveRoom(); if (wasGuest) { goToWorld(null); return; }
   mpStatus(''); updateMpHud();
 }
-mpEl('hostBtn').onclick = hostGame;
+mpEl('hostBtn').onclick = () => hostGame();
 mpEl('joinBtn').onclick = () => joinGame(mpEl('joinCode').value);
 mpEl('ffChk').onchange = () => { if (NET.role !== 'host') return; NET.ff = mpEl('ffChk').checked; netSend({ t: 'ff', v: NET.ff }); mpLobby();
   toast(NET.ff ? '⚔️ Friendly fire ON — a player knock-out keeps your loot' : '🤝 Friendly fire OFF', 2500); };
-function netDig(g) { if (!Array.isArray(g) || g.length < 4) return; const e = [num(g[0], -HALF, HALF), num(g[1], -HALF, HALF), num(g[2], .5, 9), num(g[3], .1, 8)];
+const digClean = g => [num(g[0], -HALF, HALF), num(g[1], -HALF, HALF), num(g[2], .5, 9), num(g[3], .1, 8)];
+function netDig(g) { if (!Array.isArray(g) || g.length < 4) return; const e = digClean(g);
   deformTerrain(e[0], e[1], e[2], e[3], true); digLog.push(e); }
 // ---- other players: a body like yours (different colour) with a name tag + health bar
 const NET_COLS = [0xd94848, 0x3bb85a, 0xe0a020, 0x9050d0, 0x20b0c0, 0xe060a0, 0x707070, 0xf07030];
 function safeItem(h) { try { const o = typeof h === 'string' ? JSON.parse(h) : null; if (!o || !o.t || typeof o.t !== 'object') return null; const t = {};
-  for (const k in o.t) if (BASE[k] && Number.isFinite(+o.t[k]) && +o.t[k] > 0) t[k] = Math.min(30, +o.t[k]); return Object.keys(t).length ? makeItem(t, num(o.p, 0, 1e4), Math.round(num(o.r, 0, 12))) : null; } catch (e) { return null; } }
+  for (const k in o.t) if (BASE[k] && Number.isFinite(+o.t[k]) && +o.t[k] > 0) t[k] = Math.min(30, +o.t[k]); return Object.keys(t).length ? makeItem(t, num(o.p, 0, 1e4), Math.round(num(o.r, 1, 12))) : null; } catch (e) { return null; } }
 function drawTag(o) { const c = o.tagC, x = c.getContext('2d'); x.clearRect(0, 0, 256, 72);
   x.font = '800 30px Segoe UI, system-ui, sans-serif'; x.textAlign = 'center'; x.lineWidth = 6; x.strokeStyle = 'rgba(0,0,0,.75)'; x.strokeText(o.name, 128, 32); x.fillStyle = '#fff'; x.fillText(o.name, 128, 32);
   x.fillStyle = 'rgba(0,0,0,.6)'; x.fillRect(48, 46, 160, 14); x.fillStyle = o.hp / o.mx > .35 ? '#5fe070' : '#ff5050'; x.fillRect(50, 48, 156 * clamp(o.hp / o.mx, 0, 1), 10); o.tagTex.needsUpdate = true; }
@@ -3621,7 +3788,7 @@ function netState(d) {
     o = { id, name: 'Player', a: null, tag, sk: null, tagC, tagTex, x: num(d.x, -HALF, HALF), y: num(d.y, -400, 400), z: num(d.z, -HALF, HALF), tx: 0, ty: 0, tz: 0, yaw: 0, hp: 100, mx: 100, u: -1, alive: true, vis: false, held: null, hs: '', walk: 0, seen: 0, tagKey: '' };
     NET.others.set(id, o); setTimeout(() => { if (NET.others.has(id)) { toast(`👥 <b>${esc(o.name)}</b> joined`, 2500); if (NET.role) mpLobby(); } }, 50); }
   o.name = String(d.n || 'Player').slice(0, 14); o.tx = num(d.x, -HALF, HALF); o.ty = num(d.y, -400, 400); o.tz = num(d.z, -HALF, HALF); o.yaw = num(d.yaw, -10, 10);
-  o.hp = num(d.hp, 0, 1e5); o.mx = num(d.mx, 1, 1e5); o.u = Math.round(num(d.u, -1, 99)); o.alive = !!d.a; o.sw = !!d.s; o.seen = performance.now();
+  o.hp = num(d.hp, 0, 1e5); o.mx = num(d.mx, 1, 1e5); o.u = Math.round(num(d.u, -1, 99)); o.alive = !!d.a; if (d.s && !o.sw) NET.actions++; o.sw = !!d.s; { const t = performance.now(); if (o.seen) o.gap = lerp(o.gap || .08, Math.min(1, (t - o.seen) / 1000), .15); o.seen = t; } // gap: how often their news arrives
   const sk = typeof d.sk === 'string' ? d.sk.slice(0, 120) : '';
   if (!o.a || sk !== o.sk) { // build (or rebuild) their body with their skin
     o.sk = sk; if (o.a) scene.remove(o.a.g); o.a = buildPlayer(parseSkin(sk)); o.a.g.add(o.tag); o.a.g.position.set(o.x, o.y, o.z);
@@ -3655,7 +3822,7 @@ function buildSkinCtl() {
     head('Hair') + swatch('ha', HAIR_TONES, 'Hair colour') + col('ha', '💇 Hair colour') + sel('hs', '✂️ Hair style', HAIR_STYLES) +
     head('Style') + sel('hat', '🎩 Hat', HATS) + sel('back', '🧣 Back', BACKS) + col('ac', '🎨 Hat / scarf / cape');
 }
-function skinChanged() { try { localStorage.setItem('mq-skin', skinStr(mySkin)); } catch (e) { } applyMySkin(); if (skinPv) skinPreviewBuild(); }
+function skinChanged() { store.set('mq-skin', skinStr(mySkin)); applyMySkin(); if (skinPv) skinPreviewBuild(); }
 skinCtl.addEventListener('input', e => { const k = e.target.dataset.k; if (!k) return; mySkin[k] = e.target.type === 'color' ? parseInt(e.target.value.slice(1), 16) : +e.target.value;
   if (skinPv) skinPv.zoom = FACE_KEYS.includes(k) || (skinPv.zoom && (k === 'ha' || k === 's')); skinChanged(); });
 skinCtl.addEventListener('click', e => { const d = e.target.dataset || {};
@@ -3816,11 +3983,12 @@ function updateVProjs(dt) {
     if (p.life <= 0 || p.pos.y < groundAt(p.pos.x, p.pos.z, p.pos.y)) { if (p.life > 0) burst(p.pos, 0x9a7a5a, 4, 2, .3, 4); scene.remove(p.m); vprojs.splice(i, 1); } }
 }
 // what the host tells a new friend about the world right now
-function welcomeMsg() { return { t: 'welcome', seed: WORLD_SEED, ff: NET.ff, tod, day: dayNum, digs: digLog,
+function welcomeMsg() { return { t: 'welcome', pid: iu && ROOM.info ? idOf(ROOM.info.self) : undefined, bq: NET.all ? NET.all.seq : 0, seed: WORLD_SEED, ff: NET.ff, tod, day: dayNum, digs: digLog,
   loot: loot.slice(0, 1500).map(l => [l.lid, JSON.stringify(ser(l.it)), r2(l.x), r2(l.z), r2(l.g.position.y)]),
   ch: chests.map((c, i) => c.open ? i : -1).filter(i => i >= 0), lr: lairs.map((L, i) => L.defeated ? i : -1).filter(i => i >= 0) }; }
 function applyWelcome(d) {
-  for (const g of (Array.isArray(d.digs) ? d.digs : []).slice(0, 5000)) netDig(g);
+  const have = new Map(); for (const g of digLog) { const k = digClean(g).join(); have.set(k, (have.get(k) || 0) + 1); }
+  for (const g of (Array.isArray(d.digs) ? d.digs : []).slice(0, 5000)) { const k = Array.isArray(g) ? digClean(g).join() : '', n = have.get(k); if (n) have.set(k, n - 1); else netDig(g); }
   for (const m of monsters) scene.remove(m.g); monsters.length = 0; ghostMap.clear(); clearEProjs();
   for (const l of loot.slice()) removeLoot(l);
   for (const e of (Array.isArray(d.loot) ? d.loot : []).slice(0, 1500)) { if (!Array.isArray(e)) continue; const it = safeItem(e[1]);
@@ -3867,14 +4035,14 @@ function netData(d, c) {
     case 'dig': netDig(d.d); break;
     case 'hit': if (d.to === NET.id) netHurt(d); break;
     case 'kill': if (d.byId === NET.id) { toast(`⚔️ You knocked out <b>${esc(String(d.n).slice(0, 14))}</b>! (they keep their loot)`, 3000); } else toast(`⚔️ <b>${esc(String(d.by).slice(0, 14))}</b> knocked out <b>${esc(String(d.n).slice(0, 14))}</b>`, 3000); break;
-    case 'bye': if (d.id === 'host' && NET.role === 'guest') break; removeOther(String(d.id)); break;
+    case 'bye': if (d.id === 'host' && NET.role === 'guest') { if (iu) hostGone(); break; } removeOther(String(d.id)); break;
     case 'tod': if (NET.role === 'guest') { tod = num(d.tod, 0, .999); const dd = Math.round(num(d.day, 1, 1e6)); if (dd !== dayNum) { dayNum = dd; onNewDay(); } } break;
     case 'ff': if (NET.role === 'guest') { NET.ff = !!d.v; toast(NET.ff ? '⚔️ The host turned friendly fire <b>ON</b> — a player knock-out keeps your loot' : '🤝 The host turned friendly fire <b>OFF</b>', 3000); mpLobby(); } break;
   }
 }
 let netHiddenT = performance.now(); // browsers pause the game loop in a hidden tab / when the phone switches apps: keep talking so friends don't see you "leave"
-setInterval(() => { if (!document.hidden) return; const n = performance.now(); netTick(Math.min(.5, (n - netHiddenT) / 1000)); netHiddenT = n; }, 250);
-document.addEventListener('visibilitychange', () => { netHiddenT = performance.now(); });
+const hiddenTimer = setInterval(() => { if (!document.hidden) return; const n = performance.now(); netTick(Math.min(.5, (n - netHiddenT) / 1000)); netHiddenT = n; }, 250);
+onDoc('visibilitychange', () => { netHiddenT = performance.now(); });
 function netTick(dt) {
   if (!NET.role) return;
   player.pvpCd = (player.pvpCd || 0) - dt;
@@ -3885,9 +4053,10 @@ function netTick(dt) {
   if (NET.role === 'host') { NET.todT -= dt; if (NET.todT <= 0) { NET.todT = 2; netSend({ t: 'tod', tod, day: dayNum }); }
     NET.msT = (NET.msT || 0) - dt; if (NET.msT <= 0 && NET.conns.size) { NET.msT = .1; netSend({ t: 'ms', l: monSnapshot() }); } } // monsters, 10× a second
   updateVProjs(dt);
-  const me = caveZones.indexOf(player.under), now = performance.now(), k = Math.min(1, dt * 12);
+  const me = caveZones.indexOf(player.under), now = performance.now();
   for (const o of [...NET.others.values()]) {
     if (now - o.seen > 10000) { removeOther(o.id); continue; } // lost connection
+    const k = Math.min(1, dt * clamp(1.7 / (o.gap || .08), 4, 12)); // rarer news = smoother gliding
     const far = Math.hypot(o.tx - o.x, o.tz - o.z) > 15 || Math.abs(o.ty - o.y) > 15, ox = o.x, oz = o.z;
     o.x = far ? o.tx : lerp(o.x, o.tx, k); o.y = far ? o.ty : lerp(o.y, o.ty, k); o.z = far ? o.tz : lerp(o.z, o.tz, k);
     o.vis = o.alive && o.u === me && state !== 'menu'; o.a.g.visible = o.vis; if (!o.vis) continue;
@@ -4058,7 +4227,9 @@ function updateCamera(dt) {
 
 // ============================================================ boot
 let last = performance.now();
+function syncPlaying() { const v = String(state === 'play' && alive), d = document.documentElement.dataset; if (d.iuPlaying !== v) d.iuPlaying = v; } // IU counts play time from this
 function loop(now) {
+  if (life.signal.aborted) return;
   requestAnimationFrame(loop);
   const dt = clamp((now - last) / 1000, 0, .05); last = now; // (never negative: rAF time can lag behind performance.now)
   if (innerWidth !== fitW || innerHeight !== fitH) fitView(); // catches size changes that don't fire 'resize' (phone address bars, embeds)
@@ -4070,9 +4241,10 @@ function loop(now) {
   renderer.clear();
   renderer.render(scene, camera);
   if (state !== 'menu' && alive) { renderer.clearDepth(); renderer.render(vmScene, vmCam); }
-  updateLockHint();
+  updateLockHint(); syncPlaying();
 }
 function generate() {
+  if (life.signal.aborted) return;
   buildTerrain(); caveZones.forEach(buildCaveZone); biomes.forEach(buildBiome); buildHell(); buildSky(); placeLairs();
   for (let k = 0; k < 9; k++) { const s = landSpot(WATER + 2, 24, .2, 12, 30); if (s) buildHouse(s.x, s.z); }
   for (let k = 0; k < 6; k++) { const s = landSpot(WATER + 2, 34, .3, 11, 40); if (s) buildCave(s.x, s.z); }
@@ -4091,17 +4263,51 @@ function generate() {
   buildMapImg(); renderInv(); drawMinimap();
   const b = document.getElementById('playBtn'); b.disabled = false; b.textContent = SAVE ? `▶ Continue — Day ${SAVE.day}` : '▶ Play'; if (SAVE) document.getElementById('newWorldBtn').style.display = '';
   if (JOIN) { b.textContent = '▶ Play with friends'; document.getElementById('mpName').value = JOIN.name || ''; joinGame(JOIN.code, true); }
+  worldReady();
 }
 document.getElementById('playBtn').onclick = () => {
   try { if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); mrand.s = 1 + Math.floor(Math.random() * 1e6); newSection(); initMusic(); } catch (e) { }
   document.getElementById('startScreen').style.display = 'none'; state = 'play'; camYaw = Math.PI; camPitch = 0; last = performance.now();
   if (!isTouch) tryLock();
-  if (NET.role) toast(`👥 Playing online in room <b>${NET.code}</b>${NET.ff ? ' · ⚔️ friendly fire ON' : ''}`, 4000); else
+  if (NET.role) toast(`👥 Playing online in room <b>${showCode(NET.code)}</b>${NET.ff ? ' · ⚔️ friendly fire ON' : ''}`, 4000); else
   toast(SAVE ? '🛏️ Welcome back! Your saved game continues.' : 'Grab the 🏹 and 🗡️, then drag one onto the other!<br>🛏️ Sleep in a bed inside a house to save.', 4000);
 };
 applySettings();
 requestAnimationFrame(loop);
 setTimeout(generate, 50);
+function stop() { // put everything away before another world starts in the same page
+  if (skinPv) closeSkin(); state = 'menu'; syncPlaying(); if (locked()) document.exitPointerLock();
+  if (NET.lost) clearTimeout(NET.lost.timer); NET.lost = null; NET.role = null; try { if (NET.peer) NET.peer.destroy(); } catch (e) { } NET.peer = NET.host = null; NET.conns.clear();
+  life.abort(); clearInterval(hiddenTimer); clearInterval(pumpTimer); try { if (actx) actx.close(); } catch (e) { }
+  try { renderer.dispose(); renderer.forceContextLoss(); } catch (e) { }
+}
+// what the Arena check may ask. These only look at the game or press the same buttons a player presses.
+const check = {
+  state: () => state + ':' + (alive ? '' : 'down:') + Math.round(player.pos.x) + ',' + Math.round(player.pos.z) + ':' + sel,
+  progress: () => [WORLD_SEED, 'day ' + dayNum, 'coins ' + coins, 'kills ' + player.kills, 'merges ' + mergesDone, 'hp ' + player.baseMax, player.bed ? 'bed ' + Math.round(player.bed.x) + ',' + Math.round(player.bed.z) : 'no bed'].join(' | '),
+  save() { const near = beds.slice().sort((a, b) => Math.hypot(a.x - player.pos.x, a.z - player.pos.z) - Math.hypot(b.x - player.pos.x, b.z - player.pos.z))[0]; // the only way to save is to sleep in a bed: go to the nearest one
+    if (!near || !alive || NET.role === 'guest') return false; player.pos.set(near.spawn.x, near.spawn.y, near.spawn.z); player.vy = 0; const before = saveSid; sleepInBed(near); return saveSid !== before; },
+  play() { if (state === 'menu') document.getElementById('playBtn').click(); },
+  host: code => hostGame(code), join: code => joinGame(code), role: () => NET.role, friends: () => NET.others.size,
+  swing() { if (state !== 'play' || !alive || player.cd > 0 || player.swingT > 0 || player.aimT > 0) return false; attack(); return true; }, actions: () => NET.actions };
+return { stop, ready, net: netEvents, check };
+}
+// the page finishes loading first (the start screen is there at once), then the world is made
+const started = new Promise(r => { const go = () => { game = runGame(null); r(); }; if (document.readyState === 'complete') go(); else window.addEventListener('load', () => setTimeout(go, 0), { once: true }); });
+{ const nap = ms => new Promise(r => setTimeout(r, ms)), until = async (f, ms) => { for (const end = Date.now() + ms; Date.now() < end; await nap(100)) if (f()) return true; return false; };
+  const TEST_ROOM = '7E57A12E4A00'; // both test windows enter this one room
+  globalThis.IUArenaTest = {
+    async state() { await started; await game.ready; return game.check.state(); },
+    async progress() { await started; await game.ready; return game.check.progress(); },
+    async save() { await started; await game.ready; return game.check.save(); } };
+  if (iu && iu.join && iu.Peer) Object.assign(globalThis.IUArenaTest, {
+    async join() { await started; await game.ready; game.check.play(); if (game.check.role()) return true;
+      const err = await new Promise(r => enterRoom(TEST_ROOM, r)); if (err) return false;
+      if (idOf(ROOM.info.host) === idOf(ROOM.info.self)) game.check.host(TEST_ROOM); else { await nap(1500); game.check.join(TEST_ROOM); } // first one in is the host, like in a real room
+      const ok = await until(() => game.check.role(), 60000); await game.ready; game.check.play(); return ok; },
+    async send() { return await until(() => game.check.friends() > 0, 15000) && await until(() => game.check.swing(), 5000); },
+    received: () => game ? game.check.actions() : 0 });
+}
 </script>
 </body>
 </html>

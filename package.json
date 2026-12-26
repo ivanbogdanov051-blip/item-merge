@@ -1,0 +1,12 @@
+{
+  "name": "merge-quest",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build-arena.mjs",
+    "test": "node tools/build-arena.mjs --check && node tests/run.mjs",
+    "release:check": "npm run build && npm test",
+    "prepare": "git config core.hooksPath .githooks"
+  },
+  "devDependencies": { "playwright": "1.66.1" }
+}

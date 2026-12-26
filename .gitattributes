@@ -1,0 +1,5 @@
+index.html text eol=lf
+arena/* text eol=lf
+vendor/*.js text eol=lf
+.githooks/* text eol=lf
+*.mjs text eol=lf
